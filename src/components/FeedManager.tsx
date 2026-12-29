@@ -94,6 +94,7 @@ import {
 } from '../types/rss';
 import { formatRelativeTime } from '../utils/format';
 import { isSafeHttpUrl } from '../utils/sanitize';
+import { AppUpdateSection } from './AppUpdateSection';
 import { OpmlImportModal } from './OpmlImportModal';
 
 const SAMPLE_FEEDS = ['https://arpitbhayani.me/rss.xml', 'https://tdd.cat/rss.xml'];
@@ -1804,6 +1805,9 @@ export function FeedManager({
           )}
         </div>
       </section>
+
+      <AppUpdateSection />
+
       <OpmlImportModal
         isOpen={opmlModalState.isOpen}
         fileName={opmlModalState.fileName}
