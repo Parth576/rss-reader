@@ -4,6 +4,7 @@ import {
   BarChart3,
   Bookmark,
   BookOpen,
+  Download,
   Inbox,
   Moon,
   RefreshCw,
@@ -27,6 +28,17 @@ const PdfReaderView = lazy(() => import('./components/PdfReaderView'));
 import { useAppLifecycle } from './hooks/useAppLifecycle';
 import { useArticleActions } from './hooks/useArticleActions';
 import { CapacitorPlatformAdapter, getPlatformAdapter } from './platform';
+import {
+  checkForAppUpdate,
+  clearDismissedUpdateVersion,
+  dismissUpdateVersion,
+  downloadAndInstallUpdate,
+  formatBytes,
+  isNativeAndroidUpdaterAvailable,
+  requestInstallPermissionAndInstallApk,
+  type ApkDownloadProgress,
+  type GithubReleaseInfo,
+} from './services/appUpdater';
 import { MANUAL_FEED_ID } from './services/articleSaver';
 import { resolveArticleTopics } from './services/clusteringAlgorithm';
 import {
@@ -96,6 +108,11 @@ export function App() {
     title: string;
   } | null>(null);
   const [needsAndroidStorageAccess, setNeedsAndroidStorageAccess] = useState(false);
+  const [availableUpdate, setAvailableUpdate] = useState<GithubReleaseInfo | null>(null);
+  const [isUpdatingApp, setIsUpdatingApp] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<ApkDownloadProgress | null>(null);
+  const [pendingUpdateApkPath, setPendingUpdateApkPath] = useState<string | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
   const [viewFilter, setViewFilter] = useState<ViewFilter>(() => ({
     itemType: 'all',
     feedIds: new Set<string>(),
@@ -178,6 +195,18 @@ export function App() {
       if (active && isMacClusteringSupported(adapter)) {
         void runMacClustering(adapter).catch(() => {});
       }
+
+      if (active && isNativeAndroidUpdaterAvailable()) {
+        void checkForAppUpdate(adapter, { force: false })
+          .then((result) => {
+            if (active && result.status === 'update_available' && !result.isDismissed && result.release) {
+              setAvailableUpdate(result.release);
+            }
+          })
+          .catch(() => {
+            // Non-fatal startup update check (e.g. offline or rate-limited)
+          });
+      }
     };
 
     void init();
@@ -185,6 +214,62 @@ export function App() {
       active = false;
     };
   }, [checkAndroidStorageAndHydrate]);
+
+  const handleDownloadBannerUpdate = useCallback(async () => {
+    if (!availableUpdate) return;
+    setIsUpdatingApp(true);
+    setUpdateError(null);
+    setUpdateProgress(null);
+    setPendingUpdateApkPath(null);
+    try {
+      const adapter = getPlatformAdapter();
+      const result = await downloadAndInstallUpdate(availableUpdate, adapter, {
+        onProgress: (p) => setUpdateProgress(p),
+      });
+      if (result.status === 'permission_required' && result.apkPath) {
+        setPendingUpdateApkPath(result.apkPath);
+      } else if (result.status === 'installer_launched') {
+        clearDismissedUpdateVersion();
+        setRefreshBanner(`Android installer opened for ${availableUpdate.tagName}.`);
+      } else if (result.status === 'external_only' && result.externalUrl) {
+        window.open(result.externalUrl, '_blank', 'noopener,noreferrer');
+      }
+    } catch (err) {
+      setUpdateError(err instanceof Error ? err.message : 'Failed to download update.');
+    } finally {
+      setIsUpdatingApp(false);
+    }
+  }, [availableUpdate]);
+
+  const handleGrantAndInstallBannerUpdate = useCallback(async () => {
+    if (!pendingUpdateApkPath) return;
+    setUpdateError(null);
+    try {
+      const result = await requestInstallPermissionAndInstallApk(pendingUpdateApkPath);
+      if (result.status === 'installer_launched') {
+        setPendingUpdateApkPath(null);
+        clearDismissedUpdateVersion();
+        setRefreshBanner(
+          availableUpdate
+            ? `Android installer opened for ${availableUpdate.tagName}.`
+            : 'Android installer opened.'
+        );
+      } else {
+        setUpdateError('Enable "Allow from this source" and tap Allow & Install again.');
+      }
+    } catch (err) {
+      setUpdateError(err instanceof Error ? err.message : 'Failed to launch installer.');
+    }
+  }, [pendingUpdateApkPath, availableUpdate]);
+
+  const handleDismissUpdateBanner = useCallback(() => {
+    if (availableUpdate) {
+      dismissUpdateVersion(availableUpdate.version);
+    }
+    setAvailableUpdate(null);
+    setPendingUpdateApkPath(null);
+    setUpdateError(null);
+  }, [availableUpdate]);
 
   const handleGrantAndroidStorage = useCallback(async () => {
     const adapter = getPlatformAdapter();
@@ -761,6 +846,85 @@ export function App() {
             >
               Grant Storage Access
             </button>
+          </div>
+        )}
+
+        {availableUpdate && (
+          <div
+            role="status"
+            className="mb-4 space-y-2 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-100"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Download className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                <div>
+                  <p className="font-semibold">
+                    Update available: {availableUpdate.tagName}
+                  </p>
+                  {availableUpdate.apkAsset && (
+                    <p className="text-[11px] text-amber-800 dark:text-amber-300">
+                      {availableUpdate.apkAsset.name}
+                      {availableUpdate.apkAsset.sizeBytes > 0
+                        ? ` (${formatBytes(availableUpdate.apkAsset.sizeBytes)})`
+                        : ''}
+                    </p>
+                  )}
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                {pendingUpdateApkPath ? (
+                  <button
+                    type="button"
+                    onClick={() => void handleGrantAndInstallBannerUpdate()}
+                    className="rounded-lg bg-amber-600 px-3 py-1.5 font-semibold text-white hover:bg-amber-700"
+                  >
+                    Allow &amp; Install
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={isUpdatingApp}
+                    onClick={() => void handleDownloadBannerUpdate()}
+                    className="rounded-lg bg-amber-600 px-3 py-1.5 font-semibold text-white hover:bg-amber-700 disabled:opacity-50"
+                  >
+                    {isUpdatingApp ? 'Downloading…' : 'Update'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={isUpdatingApp}
+                  onClick={handleDismissUpdateBanner}
+                  className="text-amber-800 hover:text-amber-950 disabled:opacity-50 dark:text-amber-300 dark:hover:text-amber-100"
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+
+            {isUpdatingApp && (
+              <div className="space-y-1">
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-amber-200 dark:bg-amber-900/60">
+                  <div
+                    className="h-full bg-amber-600 transition-all"
+                    style={{
+                      width: `${updateProgress && updateProgress.percent >= 0 ? updateProgress.percent : 15}%`,
+                    }}
+                  />
+                </div>
+                {updateProgress && updateProgress.totalBytes > 0 && (
+                  <p className="font-mono text-[11px] text-amber-800 dark:text-amber-300">
+                    {updateProgress.percent}% ({formatBytes(updateProgress.downloadedBytes)} /{' '}
+                    {formatBytes(updateProgress.totalBytes)})
+                  </p>
+                )}
+              </div>
+            )}
+
+            {updateError && (
+              <p className="rounded-md bg-rose-50 px-2.5 py-1.5 text-rose-700 dark:bg-rose-950/50 dark:text-rose-300">
+                {updateError}
+              </p>
+            )}
           </div>
         )}
 
